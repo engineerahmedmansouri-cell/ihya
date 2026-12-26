@@ -12,9 +12,10 @@ Forensic images are evidence. Most recovery tools ask you to trust that they ope
 | --- | --- |
 | Partition tables | MBR and GPT, with GPT header and entry-array CRC32 verification |
 | FAT12 / FAT16 / FAT32 | Deleted directory entries, contiguous-cluster recovery, per-file verdict |
-| exFAT, NTFS | Not implemented yet. The report says so instead of guessing. |
+| exFAT | Deleted entries (InUse bit cleared), allocation-bitmap verdicts, intact names |
+| NTFS | Not implemented yet. The report says so instead of guessing. |
 | Report | One self-contained Arabic HTML file, right to left |
-| Tests | 21 tests, no network, no root, no downloaded images |
+| Tests | 29 tests, no network, no root, no downloaded images |
 
 ## The three verdicts, and the reason each one prints
 
@@ -35,6 +36,8 @@ cd ihya
 
 Python 3.8 or newer, standard library only. Nothing is installed, nothing is mounted, no root.
 
+exFAT deletes differently: the entry type's InUse bit is cleared, so `0x85` becomes `0x05` and the name, size and first cluster stay intact. The verdict comes from the allocation bitmap, which is authoritative, not from the FAT chain.
+
 ## Why the tests generate their own images
 
 You cannot create a deleted entry whose cluster is still free, and a second one whose cluster was reused, with `mkfs` and `mount`. So `tests/imagegen.py` writes the FAT boot sector, the FAT table, the root directory and an MBR in Python, byte by byte, following the Microsoft FAT specification. That gives the tests exact control over the three verdicts, and it runs anywhere without root or a downloaded image.
@@ -52,12 +55,12 @@ image sha256 before == after
 - It does not recover a file whose metadata was overwritten completely, and it never claims to.
 - SSD TRIM erases the blocks for real; the tool cannot bring them back and says so.
 - Encrypted or compressed images are not supported.
-- NTFS and exFAT are next, not now.
+- NTFS is next, not now.
 
 ## Sources
 
 - Microsoft, *FAT: General Overview of On-Disk Format*, version 1.03 — boot sector, FAT table, 32-byte directory entries.
-- Microsoft, *exFAT File System Specification* — for the next filesystem.
+- Microsoft, *exFAT File System Specification* — boot sector fields, directory entry types, the InUse bit, the allocation bitmap.
 - The UEFI specification's GPT chapter — header layout, CRC32 over the header and the entry array.
 
 Where a field is implementation-defined or the specification is silent, the code says `غير مؤكد` (unconfirmed) next to it instead of assuming a behaviour.

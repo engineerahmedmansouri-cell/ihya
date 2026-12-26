@@ -9,6 +9,7 @@ import re
 import sys
 
 from . import __version__, partitions, report
+from .fs.exfat import ExfatError, ExfatVolume, looks_like_exfat
 from .fs.fat import FatError, FatVolume
 from .image import DiskImage, ImageChanged
 
@@ -22,15 +23,23 @@ def _safe_name(name, index):
 
 
 def _fs_for_partition(image, entry):
-    """بيحاول يفتح نظام الملفات عند بداية القسم، وبيرجع (المجسم، النوع، السبب)."""
-    if entry.get("type") in FAT_TYPES or entry.get("type") == 0xEF:
-        try:
-            return FatVolume(image, entry["offset"]), None, ""
-        except FatError as error:
-            return None, None, f"FAT مش مقروء: {error}"
-    # أقسام من نوع تاني: بنجرّب FAT زي ما هو، ولو فشل بنقول السبب
+    """بيحاول يفتح نظام الملفات عند بداية القسم، وبيرجع (المجسم، النوع، السبب).
+
+    الترتيب: توقيع exFAT الأول (لأنه مميز ومش مشترك)، وبعده FAT. قسم نوعه
+    0x07 أو أي نوع تاني بيتجرّب برضه، ولو فشل الاتنين بنقول السبب.
+    """
+    offset = entry["offset"]
     try:
-        return FatVolume(image, entry["offset"]), None, ""
+        boot = image.read_at(offset, 512)
+    except (OSError, ValueError):
+        boot = b""
+    if looks_like_exfat(boot):
+        try:
+            return ExfatVolume(image, offset), None, ""
+        except ExfatError as error:
+            return None, None, f"exFAT مش مقروء: {error}"
+    try:
+        return FatVolume(image, offset), None, ""
     except FatError as error:
         return None, None, f"نظام الملفات مش مدعوم في النسخة دي ({error})"
 

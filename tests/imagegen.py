@@ -178,3 +178,139 @@ def disk_with_partition(path, volume_path, ptype=0x0E):
     with open(path, "wb") as handle:
         handle.write(disk)
     return path
+
+
+# -- exFAT --------------------------------------------------------------
+def _exfat_entry(entry_type, secondary_count, attributes, stream, names):
+    """بيبني مجموعة مدخلات exFAT: مدخل ملف + امتداد البيانات + مدخلات الاسم."""
+    file_entry = bytearray(32)
+    file_entry[0] = entry_type
+    file_entry[1] = secondary_count
+    struct.pack_into("<H", file_entry, 4, attributes)
+
+    stream_entry = bytearray(32)
+    stream_entry[0] = stream["type"]
+    stream_entry[1] = stream["flags"]
+    stream_entry[3] = stream["name_length"]
+    struct.pack_into("<Q", stream_entry, 8, stream["data_length"])
+    struct.pack_into("<I", stream_entry, 20, stream["first_cluster"])
+    struct.pack_into("<Q", stream_entry, 24, stream["data_length"])
+
+    name_entries = []
+    for piece in names:
+        entry = bytearray(32)
+        entry[0] = 0x41 if entry_type == 0x05 else 0xC1
+        entry[1] = stream["flags"]
+        encoded = piece.encode("utf-16-le")
+        entry[2 : 2 + len(encoded)] = encoded
+        name_entries.append(bytes(entry))
+
+    return bytes(file_entry) + bytes(stream_entry) + b"".join(name_entries)
+
+
+def _split_name(name):
+    return [name[i : i + 15] for i in range(0, len(name), 15)]
+
+
+def make_exfat_image(path, cluster_size=512, cluster_count=64, files=()):
+    """بيكتب صورة exFAT صغيرة: قطاع إقلاع، جدول FAT، خريطة تخصيص، وجذر.
+
+    files: قايمة dicts فيها name, data, deleted, first_cluster, allocated
+    (allocated=False معناها إن الكتل بتاعة الملف حرّة في الخريطة = ملف محذوف لسه
+    بياناته موجودة).
+    """
+    bytes_per_sector = 512
+    sectors_per_cluster = cluster_size // bytes_per_sector
+    fat_sector = 4
+    fat_sectors = 8
+    heap_sector = fat_sector + fat_sectors
+    root_cluster = 2
+    bitmap_cluster = 3
+
+    image = bytearray(heap_sector * bytes_per_sector + cluster_count * cluster_size)
+    boot = bytearray(bytes_per_sector)
+    boot[0:3] = b"\xeb\x76\x90"
+    boot[3:11] = b"EXFAT   "
+    struct.pack_into("<Q", boot, 64, 0)                     # PartitionOffset
+    struct.pack_into("<Q", boot, 72, len(image) // bytes_per_sector)  # VolumeLength
+    struct.pack_into("<I", boot, 80, fat_sector)            # FatOffset
+    struct.pack_into("<I", boot, 84, fat_sectors)           # FatLength
+    struct.pack_into("<I", boot, 88, heap_sector)           # ClusterHeapOffset
+    struct.pack_into("<I", boot, 92, cluster_count)         # ClusterCount
+    struct.pack_into("<I", boot, 96, root_cluster)          # FirstClusterOfRootDirectory
+    struct.pack_into("<I", boot, 100, 0x12345678)           # VolumeSerialNumber
+    struct.pack_into("<H", boot, 104, 0x0100)               # FileSystemRevision
+    boot[108] = 9                                           # 512 بايت للقطاع
+    boot[109] = sectors_per_cluster.bit_length() - 1        # 2^shift قطاع للكتلة
+    boot[110] = 1                                           # NumberOfFats
+    boot[111] = 0x80
+    boot[112] = 0xFF
+    boot[510:512] = b"\x55\xaa"
+    image[0:bytes_per_sector] = boot
+
+    def cluster_offset(cluster):
+        return heap_sector * bytes_per_sector + (cluster - 2) * cluster_size
+
+    fat = bytearray(fat_sectors * bytes_per_sector)
+    struct.pack_into("<I", fat, 0, 0xFFFFFFF8)
+    struct.pack_into("<I", fat, 4, 0xFFFFFFFF)
+    struct.pack_into("<I", fat, root_cluster * 4, 0xFFFFFFFF)
+    struct.pack_into("<I", fat, bitmap_cluster * 4, 0xFFFFFFFF)
+    image[fat_sector * bytes_per_sector : (fat_sector + fat_sectors) * bytes_per_sector] = fat
+
+    bitmap = bytearray((cluster_count + 7) // 8)
+    for cluster in (root_cluster, bitmap_cluster):
+        index = cluster - 2
+        bitmap[index // 8] |= 1 << (index % 8)
+
+    directory = bytearray(cluster_size)
+    cursor = 0
+    for spec in files:
+        data = spec["data"]
+        first_cluster = spec["first_cluster"]
+        if spec.get("allocated", False):
+            needed = max(1, (len(data) + cluster_size - 1) // cluster_size)
+            for cluster in range(first_cluster, first_cluster + needed):
+                index = cluster - 2
+                bitmap[index // 8] |= 1 << (index % 8)
+        if not spec.get("deleted", False):
+            needed = max(1, (len(data) + cluster_size - 1) // cluster_size)
+            for cluster in range(first_cluster, first_cluster + needed):
+                index = cluster - 2
+                bitmap[index // 8] |= 1 << (index % 8)
+        if data:
+            start = cluster_offset(first_cluster)
+            image[start : start + len(data)] = data
+        names = _split_name(spec["name"])
+        stream = {
+            "type": 0x40 if spec.get("deleted") else 0xC0,
+            "flags": 0x03 if spec.get("no_fat_chain", True) else 0x01,
+            "name_length": len(spec["name"]),
+            "data_length": len(data),
+            "first_cluster": first_cluster,
+        }
+        entry = _exfat_entry(
+            0x05 if spec.get("deleted") else 0x85,
+            1 + len(names),
+            spec.get("attributes", 0x20),
+            stream,
+            names,
+        )
+        directory[cursor : cursor + len(entry)] = entry
+        cursor += len(entry)
+
+    bitmap_entry = bytearray(32)
+    bitmap_entry[0] = 0x81
+    bitmap_entry[1] = 0
+    struct.pack_into("<I", bitmap_entry, 20, bitmap_cluster)
+    struct.pack_into("<Q", bitmap_entry, 24, len(bitmap))
+    directory[cursor : cursor + 32] = bytes(bitmap_entry)
+
+    start = cluster_offset(root_cluster)
+    image[start : start + cluster_size] = directory
+    start = cluster_offset(bitmap_cluster)
+    image[start : start + len(bitmap)] = bytes(bitmap)
+
+    with open(path, "wb") as handle:
+        handle.write(image)
+    return path

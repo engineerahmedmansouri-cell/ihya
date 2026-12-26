@@ -25,7 +25,8 @@ class TestDiskImage(unittest.TestCase):
 
     def test_hash_matches_hashlib(self):
         with DiskImage(self.path) as image:
-            expected = hashlib.sha256(open(self.path, "rb").read()).hexdigest()
+            with open(self.path, "rb") as handle:
+                expected = hashlib.sha256(handle.read()).hexdigest()
             self.assertEqual(expected, image.sha256())
 
     def test_unchanged_image_passes(self):
@@ -42,9 +43,11 @@ class TestDiskImage(unittest.TestCase):
                 image.verify_unchanged()
 
     def test_file_is_not_modified_by_reading(self):
-        before = hashlib.sha256(open(self.path, "rb").read()).hexdigest()
+        with open(self.path, "rb") as handle:
+            before = hashlib.sha256(handle.read()).hexdigest()
         with DiskImage(self.path) as image:
             image.read_at(0, 100)
             image.sha256()
-        after = hashlib.sha256(open(self.path, "rb").read()).hexdigest()
+        with open(self.path, "rb") as handle:
+            after = hashlib.sha256(handle.read()).hexdigest()
         self.assertEqual(before, after)
