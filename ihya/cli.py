@@ -10,6 +10,7 @@ import sys
 
 from . import __version__, partitions, report
 from .fs.exfat import ExfatError, ExfatVolume, looks_like_exfat
+from .fs.ntfs import NtfsError, NtfsVolume, looks_like_ntfs
 from .fs.fat import FatError, FatVolume
 from .image import DiskImage, ImageChanged
 
@@ -25,7 +26,7 @@ def _safe_name(name, index):
 def _fs_for_partition(image, entry):
     """بيحاول يفتح نظام الملفات عند بداية القسم، وبيرجع (المجسم، النوع، السبب).
 
-    الترتيب: توقيع exFAT الأول (لأنه مميز ومش مشترك)، وبعده FAT. قسم نوعه
+    الترتيب: توقيع exFAT، وبعده NTFS، وبعده FAT. قسم نوعه
     0x07 أو أي نوع تاني بيتجرّب برضه، ولو فشل الاتنين بنقول السبب.
     """
     offset = entry["offset"]
@@ -38,6 +39,11 @@ def _fs_for_partition(image, entry):
             return ExfatVolume(image, offset), None, ""
         except ExfatError as error:
             return None, None, f"exFAT مش مقروء: {error}"
+    if looks_like_ntfs(boot):
+        try:
+            return NtfsVolume(image, offset), None, ""
+        except NtfsError as error:
+            return None, None, f"NTFS مش مقروء: {error}"
     try:
         return FatVolume(image, offset), None, ""
     except FatError as error:

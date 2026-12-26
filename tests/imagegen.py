@@ -314,3 +314,165 @@ def make_exfat_image(path, cluster_size=512, cluster_count=64, files=()):
     with open(path, "wb") as handle:
         handle.write(image)
     return path
+
+
+# -- NTFS ---------------------------------------------------------------
+NTFS_SECTOR = 512
+NTFS_RECORD = 1024
+
+
+def _ntfs_resident(attr_type, value, name=""):
+    name_bytes = name.encode("utf-16-le")
+    header = 24
+    name_offset = header if name_bytes else 0
+    value_offset = header + len(name_bytes)
+    total = (value_offset + len(value) + 7) & ~7
+    buf = bytearray(total)
+    struct.pack_into("<I", buf, 0, attr_type)
+    struct.pack_into("<I", buf, 4, total)
+    buf[8] = 0
+    buf[9] = len(name)
+    struct.pack_into("<H", buf, 10, name_offset)
+    struct.pack_into("<I", buf, 16, len(value))
+    struct.pack_into("<H", buf, 20, value_offset)
+    buf[name_offset : name_offset + len(name_bytes)] = name_bytes
+    buf[value_offset : value_offset + len(value)] = value
+    return bytes(buf)
+
+
+def _ntfs_nonresident(attr_type, runs, real_size, allocated_size):
+    header = 64
+    total = (header + len(runs) + 7) & ~7
+    buf = bytearray(total)
+    struct.pack_into("<I", buf, 0, attr_type)
+    struct.pack_into("<I", buf, 4, total)
+    buf[8] = 1
+    struct.pack_into("<Q", buf, 16, 0)
+    struct.pack_into("<Q", buf, 24, max(0, allocated_size // NTFS_SECTOR - 1))
+    struct.pack_into("<H", buf, 32, header)
+    struct.pack_into("<Q", buf, 40, allocated_size)
+    struct.pack_into("<Q", buf, 48, real_size)
+    struct.pack_into("<Q", buf, 56, real_size)
+    buf[header : header + len(runs)] = runs
+    return bytes(buf)
+
+
+def _ntfs_runs(first_lcn, clusters):
+    """data run واحد متجاور: هيدر 0x11 وبعده الطول وبعده الإزاحة."""
+    return bytes([0x11, clusters, first_lcn & 0xFF, 0x00])
+
+
+def _ntfs_file_name(parent, name, real_size, allocated_size, namespace=1):
+    name_bytes = name.encode("utf-16-le")
+    value = bytearray(66 + len(name_bytes))
+    struct.pack_into("<Q", value, 0, parent)
+    struct.pack_into("<Q", value, 40, allocated_size)
+    struct.pack_into("<Q", value, 48, real_size)
+    struct.pack_into("<I", value, 56, 0x20)
+    value[64] = len(name)
+    value[65] = namespace
+    value[66 : 66 + len(name_bytes)] = name_bytes
+    return bytes(value)
+
+
+def _ntfs_record(flags, attributes):
+    record = bytearray(NTFS_RECORD)
+    record[0:4] = b"FILE"
+    struct.pack_into("<H", record, 4, 0x30)      # Update Sequence Array offset
+    struct.pack_into("<H", record, 6, 3)         # USN + قطاعين
+    struct.pack_into("<H", record, 16, 1)        # sequence number
+    struct.pack_into("<H", record, 18, 1)        # hard link count
+    struct.pack_into("<H", record, 20, 0x38)     # first attribute offset
+    struct.pack_into("<H", record, 22, flags)
+    struct.pack_into("<I", record, 28, NTFS_RECORD)
+    cursor = 0x38
+    for attribute in attributes:
+        record[cursor : cursor + len(attribute)] = attribute
+        cursor += len(attribute)
+    struct.pack_into("<I", record, cursor, 0xFFFFFFFF)
+    cursor += 4
+    struct.pack_into("<I", record, 24, cursor)   # used size
+    usn = b"\xaa\xbb"
+    record[0x30:0x32] = usn
+    record[0x32:0x34] = record[510:512]
+    record[0x34:0x36] = record[NTFS_RECORD - 2 : NTFS_RECORD]
+    record[510:512] = usn
+    record[NTFS_RECORD - 2 : NTFS_RECORD] = usn
+    return bytes(record)
+
+
+def make_ntfs_image(path, cluster_count=160, files=(), allocated_extra=()):
+    """صورة NTFS صغيرة: قطاع إقلاع، MFT، $Bitmap، وسجلات ملفات.
+
+    files: dicts فيها name, data, deleted, resident, first_lcn
+    allocated_extra: أرقام كتل بتتحسب محجوزة في $Bitmap (عشان حالة «جزئي»).
+    """
+    bytes_per_sector = NTFS_SECTOR
+    cluster_size = bytes_per_sector
+    mft_lcn = 4
+    mft_records = 24
+    mft_bytes = mft_records * NTFS_RECORD
+    total_size = cluster_count * cluster_size
+    if mft_lcn * cluster_size + mft_bytes > total_size:
+        raise ValueError("الصورة صغيرة على MFT")
+
+    image = bytearray(total_size)
+    boot = bytearray(bytes_per_sector)
+    boot[0:3] = b"\xeb\x52\x90"
+    boot[3:11] = b"NTFS    "
+    struct.pack_into("<H", boot, 11, bytes_per_sector)
+    boot[13] = 1
+    struct.pack_into("<Q", boot, 40, cluster_count)
+    struct.pack_into("<Q", boot, 48, mft_lcn)
+    struct.pack_into("<Q", boot, 56, mft_lcn + 2)
+    struct.pack_into("<b", boot, 64, -10)        # سجل = 2^10 = 1024 بايت
+    struct.pack_into("<b", boot, 68, 1)
+    boot[510:512] = b"\x55\xaa"
+    image[0:bytes_per_sector] = boot
+
+    allocated = set(range(0, mft_lcn + (mft_bytes + cluster_size - 1) // cluster_size))
+    allocated.update(allocated_extra)
+
+    records = {}
+    # السجلات الأساسية: 0 = $MFT، 6 = $Bitmap، 5 = الجذر
+    records[0] = _ntfs_record(0x0001, [_ntfs_resident(0x30, _ntfs_file_name(5, "$MFT", mft_bytes, mft_bytes))])
+    records[5] = _ntfs_record(
+        0x0003, [_ntfs_resident(0x30, _ntfs_file_name(5, ".", 0, 0, namespace=3))]
+    )
+
+    index = 8
+    for spec in files:
+        data = spec["data"]
+        name_value = _ntfs_file_name(5, spec["name"], len(data), len(data))
+        attributes = [_ntfs_resident(0x30, name_value)]
+        if spec.get("resident", False):
+            attributes.append(_ntfs_resident(0x80, data))
+        else:
+            clusters = max(1, (len(data) + cluster_size - 1) // cluster_size)
+            first_lcn = spec["first_lcn"]
+            attributes.append(
+                _ntfs_nonresident(0x80, _ntfs_runs(first_lcn, clusters), len(data), clusters * cluster_size)
+            )
+            start = first_lcn * cluster_size
+            image[start : start + len(data)] = data
+            if not spec.get("deleted", False):
+                allocated.update(range(first_lcn, first_lcn + clusters))
+        records[index] = _ntfs_record(
+            0x0001 if not spec.get("deleted", False) else 0x0000, attributes
+        )
+        index += 1
+
+    # $Bitmap: بت لكل كتلة، والقيمة 1 معناها محجوزة
+    bitmap = bytearray((cluster_count + 7) // 8)
+    for cluster in allocated:
+        if cluster < cluster_count:
+            bitmap[cluster // 8] |= 1 << (cluster % 8)
+    records[6] = _ntfs_record(0x0001, [_ntfs_resident(0x80, bytes(bitmap))])
+
+    for record_index, record in records.items():
+        start = mft_lcn * cluster_size + record_index * NTFS_RECORD
+        image[start : start + NTFS_RECORD] = record
+
+    with open(path, "wb") as handle:
+        handle.write(image)
+    return path
