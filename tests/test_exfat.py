@@ -114,3 +114,26 @@ class ExfatTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExfatSizeCapTests(unittest.TestCase):
+    """الحجم جاي من المدخل: رقم أكبر من القسم مينفعش يبني قايمة كتل بطوله."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "exfat.img")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_absurd_size_is_refused_instead_of_allocating(self):
+        make_exfat_image(self.path, files=[{"name": "A.TXT", "data": PAYLOAD, "deleted": True, "first_cluster": 5}])
+        image = DiskImage(self.path)
+        self.addCleanup(image.close)
+        volume = ExfatVolume(image)
+        entry = dict(volume.deleted_files()[0])
+        entry["size"] = 1 << 62
+        result = volume.recover(entry)
+        self.assertEqual(result["status"], "unrecoverable")
+        self.assertEqual(result["data"], b"")
+        self.assertIn("أكبر من حجم القسم", result["reason"])

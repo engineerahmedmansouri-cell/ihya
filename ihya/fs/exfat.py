@@ -257,6 +257,16 @@ class ExfatVolume:
                 "sha256": empty,
             }
         needed = (size + self.cluster_size - 1) // self.cluster_size
+        # الحجم جاي من المدخل، والمدخل مش موثوق. ملف مينفعش يشغل أكتر من كتل
+        # القسم نفسه، فأي رقم أكبر من كده بنرفضه قبل ما نبني قايمة كتل بطول
+        # الحجم ده (اللي كان بيخلّي صورة معدّة بعناية تفشّل الأداة بـMemoryError).
+        if needed > self.cluster_count:
+            return {
+                "data": b"",
+                "status": "unrecoverable",
+                "reason": "الحجم المكتوب في المدخل أكبر من حجم القسم كله، فمش ممكن يكون ملف حقيقي",
+                "sha256": empty,
+            }
         order = list(range(first_cluster, first_cluster + needed))
         chain_note = "الكتل متجاورة"
         if not entry["no_fat_chain"]:
