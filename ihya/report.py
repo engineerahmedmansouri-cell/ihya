@@ -97,7 +97,9 @@ footer {{ margin-top:28px; color:var(--muted); font-size:13px; }}
         )
         for item in files:
             path = item.get("saved_to")
-            name = item["name"]
+            # اسم الملف جاي من الصورة نفسها، والصورة مش موثوقة: اسم فيه
+            # <script> أو onerror لازم يظهر كنص، مش يتنفّذ وقت فتح التقرير.
+            name = _esc(item["name"])
             if item.get("name_note"):
                 name += f'<br><span class="meta">{_esc(item["name_note"])}</span>'
             if path:
