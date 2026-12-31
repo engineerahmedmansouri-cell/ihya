@@ -15,7 +15,7 @@ Forensic images are evidence. Most recovery tools ask you to trust that they ope
 | exFAT | Deleted entries (InUse bit cleared), allocation-bitmap verdicts, intact names |
 | NTFS | Deleted MFT records, resident data and data runs, `$Bitmap` verdicts, fixup-checked records |
 | Report | One self-contained Arabic HTML file, right to left |
-| Tests | 37 tests, no network, no root, no downloaded images |
+| Tests | 42 tests, no network, no root, no downloaded images |
 
 ## The three verdicts, and the reason each one prints
 
